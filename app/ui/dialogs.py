@@ -49,17 +49,22 @@ from app.models import (
 
 
 class ImportExcelDialog(QDialog):
-    """Select an Excel file, preview all sheets, check/uncheck sheets to import, and choose target workbook."""
+    """Select an Excel file, choose template mode (new/old/auto), reject heterogeneous sheets, and import."""
 
-    def __init__(self, db: Database, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        db: Database,
+        default_template_mode: str = "auto",
+        parent: Optional[QWidget] = None,
+    ):
         super().__init__(parent)
         self.db = db
         self.selected_path: Optional[Path] = None
         self._sheet_infos: list[dict] = []
         self._sheet_checked: dict[str, bool] = {}
         self._preview_worker: Optional[ExcelPreviewWorker] = None
-        self.setWindowTitle("导入 Excel（勾选需要导入的 Sheet，未勾选不导入）")
-        self.resize(880, 580)
+        self.setWindowTitle("导入 Excel（勾选需要导入的新/老模板 Sheet，异构表自动屏蔽）")
+        self.resize(920, 620)
 
         layout = QVBoxLayout(self)
 
@@ -88,9 +93,18 @@ class ImportExcelDialog(QDialog):
         scan_row.addWidget(self.scan_bar, 1)
         layout.addLayout(scan_row)
 
-        # Target workbook
-        wb_box = QGroupBox("导入目标工作簿（SQLite 分组）")
+        # Target workbook & Template mode
+        wb_box = QGroupBox("导入设置（模板类型与目标工作簿）")
         wb_lay = QFormLayout(wb_box)
+
+        self.tpl_combo = QComboBox()
+        self.tpl_combo.addItem("新模板（B=未税单价, C=数量，服务费/非服务费分拆）", "new")
+        self.tpl_combo.addItem("老模板（B=数量, C=单价，按老项目表格公式逻辑）", "old")
+        self.tpl_combo.addItem("自动识别（同时兼容新/老模板，异构表自动跳过）", "auto")
+        t_idx = self.tpl_combo.findData(default_template_mode)
+        self.tpl_combo.setCurrentIndex(t_idx if t_idx >= 0 else 2)
+        self.tpl_combo.currentIndexChanged.connect(self._on_template_mode_changed)
+
         self.wb_combo = QComboBox()
         self.wb_combo.addItem("+ 新建工作簿（按文件名自动命名）", None)
         for wb in self.db.list_workbooks():
@@ -100,19 +114,30 @@ class ImportExcelDialog(QDialog):
         self.wb_combo.currentIndexChanged.connect(
             lambda: self.new_wb_edit.setEnabled(self.wb_combo.currentData() is None)
         )
+        wb_lay.addRow("导入模板:", self.tpl_combo)
         wb_lay.addRow("目标工作簿:", self.wb_combo)
         wb_lay.addRow("新工作簿名:", self.new_wb_edit)
         layout.addWidget(wb_box)
 
+        # Unsupported / heterogeneous sheet warning banner
+        self.warn_banner = QLabel("")
+        self.warn_banner.setWordWrap(True)
+        self.warn_banner.setStyleSheet(
+            "background-color: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; "
+            "border-radius: 4px; padding: 6px 10px; font-size: 12px;"
+        )
+        self.warn_banner.setVisible(False)
+        layout.addWidget(self.warn_banner)
+
         # Sheet selector with preview table & explicit checkboxes
-        sheet_box = QGroupBox("勾选要导入的 Sheet（未勾选的不会导入）")
+        sheet_box = QGroupBox("勾选要导入的 Sheet（异构/非标准表不可勾选，不会导入系统）")
         s_lay = QVBoxLayout(sheet_box)
 
         btn_row = QHBoxLayout()
-        sel_all = QPushButton("全选")
+        sel_all = QPushButton("全选可导入项")
         sel_none = QPushButton("全不选")
         sel_invert = QPushButton("反选")
-        sel_valid = QPushButton("仅勾选识别为合同的 Sheet")
+        sel_valid = QPushButton("仅选匹配模板项")
         sel_all.clicked.connect(lambda: self._set_visible_checked("all"))
         sel_none.clicked.connect(lambda: self._set_visible_checked("none"))
         sel_invert.clicked.connect(lambda: self._set_visible_checked("invert"))
@@ -138,7 +163,7 @@ class ImportExcelDialog(QDialog):
 
         self.sheet_table = QTableWidget(0, 7)
         self.sheet_table.setHorizontalHeaderLabels(
-            ["导入", "Sheet 名称", "客户名称", "合同号", "PM", "打包", "识别状态"]
+            ["导入", "Sheet 名称", "客户名称", "合同号", "PM", "打包", "模板识别"]
         )
         self.sheet_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.sheet_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -148,7 +173,7 @@ class ImportExcelDialog(QDialog):
 
         hdr = self.sheet_table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.Interactive)
-        for c_i, w in enumerate([58, 150, 210, 145, 78, 56, 130]):
+        for c_i, w in enumerate([58, 150, 200, 140, 74, 52, 190]):
             self.sheet_table.setColumnWidth(c_i, w)
         hdr.setStretchLastSection(True)
         s_lay.addWidget(self.sheet_table, 1)
@@ -212,6 +237,38 @@ class ImportExcelDialog(QDialog):
         self.scan_bar.setValue(cur)
         self.scan_lbl.setText(f"正在扫描 ({cur}/{total}): {sname}")
 
+    def _is_info_eligible(self, info: dict) -> bool:
+        tpl = info.get("template_type", "unsupported")
+        if tpl not in ("new", "old"):
+            return False
+        mode = self.template_mode()
+        if mode == "auto":
+            return True
+        return tpl == mode
+
+    def _on_template_mode_changed(self) -> None:
+        if not self._sheet_infos:
+            return
+        self._sheet_checked = {
+            info["sheet_name"]: self._is_info_eligible(info)
+            for info in self._sheet_infos
+        }
+        self._update_warn_banner()
+        self._render_table()
+
+    def _update_warn_banner(self) -> None:
+        unsupported = [i for i in self._sheet_infos if i.get("template_type") == "unsupported"]
+        if not unsupported:
+            self.warn_banner.setVisible(False)
+            return
+        names_preview = "、".join(i["sheet_name"] for i in unsupported[:6])
+        if len(unsupported) > 6:
+            names_preview += f" 等 {len(unsupported)} 个"
+        self.warn_banner.setText(
+            f"⚠ 检测到 {len(unsupported)} 个异构/非标准 Sheet（{names_preview}），既非新模板也非老模板，已自动禁止勾选，不会导入系统。"
+        )
+        self.warn_banner.setVisible(True)
+
     def _on_preview_finished(self, infos: list) -> None:
         self.scan_lbl.setVisible(False)
         self.scan_bar.setVisible(False)
@@ -219,13 +276,35 @@ class ImportExcelDialog(QDialog):
         self._preview_worker = None
         self._sheet_infos = infos
 
-        # Default: check standard contract sheets, leave non-contract sheets unchecked
-        has_any_valid = any(info["is_contract_like"] for info in self._sheet_infos)
         self._sheet_checked = {
-            info["sheet_name"]: (info["is_contract_like"] if has_any_valid else True)
+            info["sheet_name"]: self._is_info_eligible(info)
             for info in self._sheet_infos
         }
+        self._update_warn_banner()
         self._render_table()
+
+        unsupported = [i for i in self._sheet_infos if i.get("template_type") == "unsupported"]
+        eligible = [i for i in self._sheet_infos if self._is_info_eligible(i)]
+        if not eligible and self._sheet_infos:
+            mode_lbl = {"new": "新模板", "old": "老模板", "auto": "新/老模板"}.get(self.template_mode(), "新/老模板")
+            QMessageBox.warning(
+                self,
+                "未发现可导入的模板 Sheet",
+                f"当前文件未检测到符合「{mode_lbl}」结构的 Sheet（异构/非标准表不予导入）。\n"
+                "如需导入另一种模板，可在上方「导入模板」下拉框中切换。",
+            )
+        elif unsupported:
+            names_preview = "\n".join(
+                f"• {i['sheet_name']}（{i.get('template_reason', '异构表')}）"
+                for i in unsupported[:10]
+            )
+            if len(unsupported) > 10:
+                names_preview += f"\n…等共 {len(unsupported)} 个"
+            QMessageBox.information(
+                self,
+                "发现异构/非标准 Sheet（将跳过不导入）",
+                f"以下 {len(unsupported)} 个 Sheet 不是新模板或老模板，系统已自动过滤、不会导入：\n\n{names_preview}",
+            )
 
     def _on_preview_failed(self, err_msg: str) -> None:
         self.scan_lbl.setVisible(False)
@@ -248,15 +327,21 @@ class ImportExcelDialog(QDialog):
     def _render_table(self) -> None:
         infos = self._visible_infos()
         self.sheet_table.setRowCount(len(infos))
-        ok_fg = QBrush(QColor("#166534"))
-        warn_fg = QBrush(QColor("#B45309"))
+        ok_new_fg = QBrush(QColor("#166534"))
+        ok_old_fg = QBrush(QColor("#1D4ED8"))
+        mismatch_fg = QBrush(QColor("#B45309"))
+        err_fg = QBrush(QColor("#DC2626"))
+        disabled_bg = QBrush(QColor("#F8FAFC"))
 
         for r, info in enumerate(infos):
             sname = info["sheet_name"]
-            checked = self._sheet_checked.get(sname, False)
+            tpl = info.get("template_type", "unsupported")
+            eligible = self._is_info_eligible(info)
+            checked = eligible and self._sheet_checked.get(sname, False)
 
             chk = QCheckBox()
             chk.setChecked(checked)
+            chk.setEnabled(eligible)
             chk.toggled.connect(lambda state, n=sname: self._on_checkbox_toggled(n, state))
             wrap = QWidget()
             w_lay = QHBoxLayout(wrap)
@@ -265,20 +350,33 @@ class ImportExcelDialog(QDialog):
             w_lay.addWidget(chk)
             self.sheet_table.setCellWidget(r, 0, wrap)
 
+            if tpl == "new":
+                status_txt = "✓ 新模板" if eligible else "⚠ 新模板（与所选不符）"
+                st_fg = ok_new_fg if eligible else mismatch_fg
+            elif tpl == "old":
+                status_txt = "✓ 老模板" if eligible else "⚠ 老模板（与所选不符）"
+                st_fg = ok_old_fg if eligible else mismatch_fg
+            else:
+                reason = info.get("template_reason", "异构表")
+                status_txt = f"✕ 不支持：{reason}"
+                st_fg = err_fg
+
             vals = [
                 sname,
                 info["client_name"],
                 info["contract_no"],
                 info["pm_name"],
                 "是" if info["is_package"] else "否",
-                "✓ 合同Sheet" if info["is_contract_like"] else "⚠ 非标准结构",
+                status_txt,
             ]
             for c_idx, txt in enumerate(vals, start=1):
                 it = QTableWidgetItem(txt)
-                if c_idx in (5, 6):
+                if c_idx == 5:
                     it.setTextAlignment(Qt.AlignCenter)
                 if c_idx == 6:
-                    it.setForeground(ok_fg if info["is_contract_like"] else warn_fg)
+                    it.setForeground(st_fg)
+                if not eligible:
+                    it.setBackground(disabled_bg)
                 self.sheet_table.setItem(r, c_idx, it)
             self.sheet_table.setRowHeight(r, 28)
 
@@ -294,20 +392,22 @@ class ImportExcelDialog(QDialog):
         wrap = self.sheet_table.cellWidget(row, 0)
         if wrap is not None:
             chk = wrap.findChild(QCheckBox)
-            if chk is not None:
+            if chk is not None and chk.isEnabled():
                 chk.setChecked(not chk.isChecked())
 
     def _set_visible_checked(self, mode: str) -> None:
         for info in self._visible_infos():
             sname = info["sheet_name"]
-            if mode == "all":
+            eligible = self._is_info_eligible(info)
+            if not eligible:
+                self._sheet_checked[sname] = False
+                continue
+            if mode == "all" or mode == "valid":
                 self._sheet_checked[sname] = True
             elif mode == "none":
                 self._sheet_checked[sname] = False
             elif mode == "invert":
                 self._sheet_checked[sname] = not self._sheet_checked.get(sname, False)
-            elif mode == "valid":
-                self._sheet_checked[sname] = bool(info["is_contract_like"])
         self._render_table()
 
     def _update_count(self) -> None:
@@ -330,8 +430,11 @@ class ImportExcelDialog(QDialog):
         return [
             info["sheet_name"]
             for info in self._sheet_infos
-            if self._sheet_checked.get(info["sheet_name"], False)
+            if self._is_info_eligible(info) and self._sheet_checked.get(info["sheet_name"], False)
         ]
+
+    def template_mode(self) -> str:
+        return str(self.tpl_combo.currentData() or "auto")
 
     def target_workbook_id(self) -> Optional[int]:
         return self.wb_combo.currentData()

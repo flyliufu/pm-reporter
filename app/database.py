@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS contracts (
     pm_name TEXT NOT NULL DEFAULT '',
     project_name TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '执行中',
+    template_type TEXT NOT NULL DEFAULT 'new',
     discount_price REAL,
     tax_rate REAL NOT NULL DEFAULT 0.06,
     months_json TEXT NOT NULL,
@@ -89,6 +90,7 @@ CREATE TABLE IF NOT EXISTS monthly_entries (
     line_item_id INTEGER NOT NULL REFERENCES line_items(id) ON DELETE CASCADE,
     ym TEXT NOT NULL,
     data_value REAL NOT NULL DEFAULT 0.0,
+    revenue_override REAL,
     PRIMARY KEY (line_item_id, ym)
 );
 
@@ -135,6 +137,10 @@ class Database:
                     self.conn.execute(
                         "UPDATE contracts SET status=? WHERE id=?", (inferred, row["id"])
                     )
+        if "template_type" not in c_cols:
+            self.conn.execute(
+                "ALTER TABLE contracts ADD COLUMN template_type TEXT NOT NULL DEFAULT 'new'"
+            )
 
         li_cols = {
             r["name"] for r in self.conn.execute("PRAGMA table_info(line_items)").fetchall()
@@ -143,6 +149,12 @@ class Database:
             self.conn.execute(
                 "ALTER TABLE line_items ADD COLUMN direct_tax_unit_price REAL NOT NULL DEFAULT 0.0"
             )
+
+        me_cols = {
+            r["name"] for r in self.conn.execute("PRAGMA table_info(monthly_entries)").fetchall()
+        }
+        if "revenue_override" not in me_cols:
+            self.conn.execute("ALTER TABLE monthly_entries ADD COLUMN revenue_override REAL")
 
         # Normalize any legacy multi-line client_name into single-line comma-separated
         for row in self.conn.execute(
@@ -238,6 +250,7 @@ class Database:
             pm_name=r["pm_name"],
             project_name=r["project_name"],
             status=r["status"] if "status" in r.keys() else "执行中",
+            template_type=r["template_type"] if "template_type" in r.keys() else "new",
             discount_price=r["discount_price"],
             tax_rate=r["tax_rate"],
             months=json.loads(r["months_json"]),
@@ -292,13 +305,17 @@ class Database:
             ).fetchall()
             item_ids = [ir["id"] for ir in item_rows]
             monthly_by_item: dict[int, dict[str, float]] = {iid: {} for iid in item_ids}
+            overrides_by_item: dict[int, dict[str, float]] = {iid: {} for iid in item_ids}
             if item_ids:
                 iph = ",".join("?" for _ in item_ids)
                 for mr in self.conn.execute(
-                    f"SELECT line_item_id, ym, data_value FROM monthly_entries WHERE line_item_id IN ({iph})",
+                    f"SELECT line_item_id, ym, data_value, revenue_override FROM monthly_entries WHERE line_item_id IN ({iph})",
                     item_ids,
                 ).fetchall():
-                    monthly_by_item[mr["line_item_id"]][mr["ym"]] = mr["data_value"]
+                    if mr["data_value"] is not None and mr["data_value"] != 0.0:
+                        monthly_by_item[mr["line_item_id"]][mr["ym"]] = mr["data_value"]
+                    if mr["revenue_override"] is not None:
+                        overrides_by_item[mr["line_item_id"]][mr["ym"]] = mr["revenue_override"]
 
             for ir in item_rows:
                 items_by_sec[ir["section_id"]].append(
@@ -316,6 +333,7 @@ class Database:
                         topic_no=ir["topic_no"],
                         sort_order=ir["sort_order"],
                         monthly_data=monthly_by_item.get(ir["id"], {}),
+                        monthly_revenue_overrides=overrides_by_item.get(ir["id"], {}),
                     )
                 )
 
@@ -350,9 +368,9 @@ class Database:
                 """
                 INSERT INTO contracts(
                     workbook_id, sheet_name, sort_order, client_name, contract_no,
-                    is_package, pm_name, project_name, status, discount_price, tax_rate,
+                    is_package, pm_name, project_name, status, template_type, discount_price, tax_rate,
                     months_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     contract.workbook_id,
@@ -364,6 +382,7 @@ class Database:
                     contract.pm_name,
                     contract.project_name,
                     contract.status or "执行中",
+                    contract.template_type or "new",
                     contract.discount_price,
                     contract.tax_rate,
                     json.dumps(contract.months, ensure_ascii=False),
@@ -434,11 +453,14 @@ class Database:
                         ),
                     )
                     iid = int(icur.lastrowid)
-                    for ym, val in item.monthly_data.items():
-                        if val is not None and val != 0:
+                    all_yms = set(item.monthly_data.keys()) | set(item.monthly_revenue_overrides.keys())
+                    for ym in all_yms:
+                        val = float(item.monthly_data.get(ym, 0.0) or 0.0)
+                        ovr = item.monthly_revenue_overrides.get(ym)
+                        if val != 0.0 or ovr is not None:
                             self.conn.execute(
-                                "INSERT OR REPLACE INTO monthly_entries(line_item_id, ym, data_value) VALUES (?, ?, ?)",
-                                (iid, ym, float(val)),
+                                "INSERT OR REPLACE INTO monthly_entries(line_item_id, ym, data_value, revenue_override) VALUES (?, ?, ?, ?)",
+                                (iid, ym, val, float(ovr) if ovr is not None else None),
                             )
         return cid
 
@@ -447,7 +469,7 @@ class Database:
             """
             UPDATE contracts SET
                 sheet_name=?, client_name=?, contract_no=?, is_package=?,
-                pm_name=?, project_name=?, status=?, discount_price=?, tax_rate=?, updated_at=?
+                pm_name=?, project_name=?, status=?, template_type=?, discount_price=?, tax_rate=?, updated_at=?
             WHERE id=?
             """,
             (
@@ -458,6 +480,7 @@ class Database:
                 contract.pm_name,
                 contract.project_name,
                 contract.status or "执行中",
+                contract.template_type or "new",
                 contract.discount_price,
                 contract.tax_rate,
                 _now(),
@@ -474,7 +497,7 @@ class Database:
                 """
                 UPDATE contracts SET
                     sheet_name=?, sort_order=?, client_name=?, contract_no=?,
-                    is_package=?, pm_name=?, project_name=?, status=?, discount_price=?,
+                    is_package=?, pm_name=?, project_name=?, status=?, template_type=?, discount_price=?,
                     tax_rate=?, months_json=?, updated_at=?
                 WHERE id=?
                 """,
@@ -487,6 +510,7 @@ class Database:
                     contract.pm_name,
                     contract.project_name,
                     contract.status or "执行中",
+                    contract.template_type or "new",
                     contract.discount_price,
                     contract.tax_rate,
                     json.dumps(contract.months, ensure_ascii=False),
@@ -629,11 +653,14 @@ class Database:
                         )
                         iid = int(icur.lastrowid)
 
-                    for ym, val in item.monthly_data.items():
-                        if val is not None and val != 0:
+                    all_yms = set(item.monthly_data.keys()) | set(item.monthly_revenue_overrides.keys())
+                    for ym in all_yms:
+                        val = float(item.monthly_data.get(ym, 0.0) or 0.0)
+                        ovr = item.monthly_revenue_overrides.get(ym)
+                        if val != 0.0 or ovr is not None:
                             self.conn.execute(
-                                "INSERT OR REPLACE INTO monthly_entries(line_item_id, ym, data_value) VALUES (?, ?, ?)",
-                                (iid, ym, float(val)),
+                                "INSERT OR REPLACE INTO monthly_entries(line_item_id, ym, data_value, revenue_override) VALUES (?, ?, ?, ?)",
+                                (iid, ym, val, float(ovr) if ovr is not None else None),
                             )
 
     def update_contract_timeline(
@@ -804,18 +831,47 @@ class Database:
 
     # ---- Monthly Data & Flags ----
 
-    def set_monthly_entry(self, line_item_id: int, ym: str, data_value: float) -> None:
-        if data_value == 0:
+    def set_monthly_entry(
+        self,
+        line_item_id: int,
+        ym: str,
+        data_value: float,
+        revenue_override: Optional[float] = None,
+        preserve_override: bool = False,
+    ) -> None:
+        if preserve_override:
+            row = self.conn.execute(
+                "SELECT revenue_override FROM monthly_entries WHERE line_item_id=? AND ym=?",
+                (line_item_id, ym),
+            ).fetchone()
+            revenue_override = row["revenue_override"] if row else None
+
+        if data_value == 0 and revenue_override is None:
             self.conn.execute(
                 "DELETE FROM monthly_entries WHERE line_item_id=? AND ym=?",
                 (line_item_id, ym),
             )
         else:
             self.conn.execute(
-                "INSERT OR REPLACE INTO monthly_entries(line_item_id, ym, data_value) VALUES (?, ?, ?)",
-                (line_item_id, ym, float(data_value)),
+                "INSERT OR REPLACE INTO monthly_entries(line_item_id, ym, data_value, revenue_override) VALUES (?, ?, ?, ?)",
+                (
+                    line_item_id,
+                    ym,
+                    float(data_value),
+                    float(revenue_override) if revenue_override is not None else None,
+                ),
             )
         self.conn.commit()
+
+    def set_monthly_revenue_override(
+        self, line_item_id: int, ym: str, revenue_override: Optional[float]
+    ) -> None:
+        row = self.conn.execute(
+            "SELECT data_value FROM monthly_entries WHERE line_item_id=? AND ym=?",
+            (line_item_id, ym),
+        ).fetchone()
+        data_value = float(row["data_value"]) if row and row["data_value"] is not None else 0.0
+        self.set_monthly_entry(line_item_id, ym, data_value, revenue_override=revenue_override)
 
     def set_section_month_flag(self, section_id: int, ym: str, status_text: str) -> None:
         if not status_text:

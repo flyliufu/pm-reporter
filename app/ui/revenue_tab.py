@@ -161,7 +161,7 @@ class RevenueTab(QWidget):
         layout.addLayout(search_bar)
 
         tip = QLabel(
-            "操作提示：前 7 列已锁定固定；选中右侧白色【数据】格可直接键盘打字输入（支持 Delete 清空、Ctrl+V 粘贴、右键快速标记“是否提交系统”），实时按公式重算且不跳光标。"
+            "操作提示：前 7 列已锁定；在【数据】格输入数量自动按公式算收入，也可直接双击【确认收入】格手填总价（红底飘红表示当前值与公式试算不一致，保留表格/手填原值且不影响操作；清空或右键可恢复公式）。"
         )
         tip.setStyleSheet("color: #64748B; font-size: 12px;")
         layout.addWidget(tip)
@@ -318,11 +318,12 @@ class RevenueTab(QWidget):
             self._updating = False
             return
 
+        tpl_tag = "【老模板】" if (self.contract.template_type or "new") == "old" else "【新模板】"
         if self.contract.is_package:
-            self.policy_badge.setText("🔒 打包合同封顶模式：累计确认收入不超过 H 列折后总价(含税)")
+            self.policy_badge.setText(f"{tpl_tag} 🔒 打包合同封顶模式：累计确认收入不超过 H 列折后总价(含税)")
             self.policy_badge.setProperty("class", "badge-pkg")
         else:
-            self.policy_badge.setText("📊 非打包合同模式：确认收入 = 数据 × G列含税折后单价")
+            self.policy_badge.setText(f"{tpl_tag} 📊 非打包合同模式：公式 = 数据 × G列含税折后单价（支持直接手填总价）")
             self.policy_badge.setProperty("class", "badge-std")
         self.policy_badge.style().unpolish(self.policy_badge)
         self.policy_badge.style().polish(self.policy_badge)
@@ -367,6 +368,10 @@ class RevenueTab(QWidget):
         sec_bg = QBrush(QColor("#E2EFDA"))
         input_bg = QBrush(QColor("#FFFFFF"))
         rev_bg = QBrush(QColor("#F8FAFC"))
+        mismatch_bg = QBrush(QColor("#FEE2E2"))
+        mismatch_fg = QBrush(QColor("#DC2626"))
+        ovr_bg = QBrush(QColor("#EEF2FF"))
+        ovr_fg = QBrush(QColor("#4338CA"))
         sub_bg = QBrush(QColor("#EBF5FF"))
         cap_bg = QBrush(QColor("#FEF3C7"))
         cap_fg = QBrush(QColor("#92400E"))
@@ -385,7 +390,9 @@ class RevenueTab(QWidget):
             sec_items: list[LineItem] = []
             for item in sec.items:
                 ci = sec_comp.items[item.id]
-                has_data = any(v != 0 for v in item.monthly_data.values())
+                has_data = any(v != 0 for v in item.monthly_data.values()) or any(
+                    v != 0 for v in item.monthly_revenue_overrides.values()
+                )
                 has_direct_g = item.pricing_mode == "direct_tax_unit" and item.direct_tax_unit_price != 0
                 if active_only and ci.discounted_tax_total == 0 and not has_data and not has_direct_g:
                     continue
@@ -490,17 +497,33 @@ class RevenueTab(QWidget):
                         ym = cm["ym"]
                         rev = ci.monthly_revenue.get(ym, 0.0)
                         capped = ci.monthly_capped.get(ym, False)
-                        cell = QTableWidgetItem(_fmt_money(rev) if rev != 0 or capped else "0.00")
+                        overridden = ci.monthly_overridden.get(ym, False)
+                        mismatch = ci.monthly_formula_mismatch.get(ym, False)
+                        formula_rev = ci.monthly_formula_revenue.get(ym, 0.0)
+                        cell = QTableWidgetItem(_fmt_money(rev) if rev != 0 or capped or overridden else "0.00")
                         cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                        cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                        if capped:
+                        if mismatch:
+                            cell.setBackground(mismatch_bg)
+                            cell.setForeground(mismatch_fg)
+                            cell.setFont(bold_font)
+                            cell.setToolTip(
+                                f"⚠ 该格数值（¥{_fmt_money(rev)}）与公式试算（¥{_fmt_money(formula_rev)}）不一致，可能存在计算问题；"
+                                "已保留表格/手填原值，不影响正常操作（清空或右键可恢复公式计算）"
+                            )
+                        elif overridden:
+                            cell.setBackground(ovr_bg)
+                            cell.setForeground(ovr_fg)
+                            cell.setFont(bold_font)
+                            cell.setToolTip("直接手填总价（与公式一致）；清空该格或右键可恢复公式模式")
+                        elif capped:
                             cell.setBackground(cap_bg)
                             cell.setForeground(cap_fg)
                             cell.setFont(bold_font)
-                            cell.setToolTip("打包合同已触发 H 列折后总价(含税) 封顶，超额部分不再确认收入")
+                            cell.setToolTip("打包合同已触发 H 列折后总价(含税) 封顶；双击可直接手填总价覆盖")
                         else:
                             cell.setBackground(rev_bg)
                             cell.setForeground(ro_fg)
+                            cell.setToolTip("按公式自动计算；也可双击直接手填总价（清空后恢复公式）")
                         self.scroll_table.setItem(r, c_idx, cell)
                     else:
                         grp = cm["group"]
@@ -625,6 +648,10 @@ class RevenueTab(QWidget):
         bold_font.setBold(True)
         normal_font = QFont()
         rev_bg = QBrush(QColor("#F8FAFC"))
+        mismatch_bg = QBrush(QColor("#FEE2E2"))
+        mismatch_fg = QBrush(QColor("#DC2626"))
+        ovr_bg = QBrush(QColor("#EEF2FF"))
+        ovr_fg = QBrush(QColor("#4338CA"))
         cap_bg = QBrush(QColor("#FEF3C7"))
         cap_fg = QBrush(QColor("#92400E"))
         ro_fg = QBrush(QColor("#334155"))
@@ -653,19 +680,35 @@ class RevenueTab(QWidget):
                         ym = cm["ym"]
                         rev = ci.monthly_revenue.get(ym, 0.0)
                         capped = ci.monthly_capped.get(ym, False)
+                        overridden = ci.monthly_overridden.get(ym, False)
+                        mismatch = ci.monthly_formula_mismatch.get(ym, False)
+                        formula_rev = ci.monthly_formula_revenue.get(ym, 0.0)
                         cell = self.scroll_table.item(r, c_idx)
                         if cell:
-                            cell.setText(_fmt_money(rev) if rev != 0 or capped else "0.00")
-                            if capped:
+                            cell.setText(_fmt_money(rev) if rev != 0 or capped or overridden else "0.00")
+                            if mismatch:
+                                cell.setBackground(mismatch_bg)
+                                cell.setForeground(mismatch_fg)
+                                cell.setFont(bold_font)
+                                cell.setToolTip(
+                                    f"⚠ 该格数值（¥{_fmt_money(rev)}）与公式试算（¥{_fmt_money(formula_rev)}）不一致，可能存在计算问题；"
+                                    "已保留表格/手填原值，不影响正常操作（清空或右键可恢复公式计算）"
+                                )
+                            elif overridden:
+                                cell.setBackground(ovr_bg)
+                                cell.setForeground(ovr_fg)
+                                cell.setFont(bold_font)
+                                cell.setToolTip("直接手填总价（与公式一致）；清空该格或右键可恢复公式模式")
+                            elif capped:
                                 cell.setBackground(cap_bg)
                                 cell.setForeground(cap_fg)
                                 cell.setFont(bold_font)
-                                cell.setToolTip("打包合同已触发 H 列折后总价(含税) 封顶，超额部分不再确认收入")
+                                cell.setToolTip("打包合同已触发 H 列折后总价(含税) 封顶；双击可直接手填总价覆盖")
                             else:
                                 cell.setBackground(rev_bg)
                                 cell.setForeground(ro_fg)
                                 cell.setFont(normal_font)
-                                cell.setToolTip("")
+                                cell.setToolTip("按公式自动计算；也可双击直接手填总价（清空后恢复公式）")
                     elif cm["kind"] == "subtotal":
                         grp = cm["group"]
                         cell = self.scroll_table.item(r, c_idx)
@@ -784,7 +827,8 @@ class RevenueTab(QWidget):
                 return
 
             old_val = item.monthly_data.get(ym, 0.0)
-            if val == old_val:
+            had_override = ym in item.monthly_revenue_overrides
+            if val == old_val and not had_override:
                 return
             if self._record_undo:
                 self._record_undo(self.contract.id, f"修改「{item.name}」{ym}月度数据")
@@ -792,7 +836,9 @@ class RevenueTab(QWidget):
                 item.monthly_data.pop(ym, None)
             else:
                 item.monthly_data[ym] = val
-            self.db.set_monthly_entry(item.id, ym, val)
+            # Editing data switches this month cell back to formula mode
+            item.monthly_revenue_overrides.pop(ym, None)
+            self.db.set_monthly_entry(item.id, ym, val, revenue_override=None)
 
             # Format cell cleanly & refresh all computed cells in-place without losing focus!
             self._updating = True
@@ -801,6 +847,40 @@ class RevenueTab(QWidget):
             self.scroll_table.blockSignals(False)
             self._updating = False
 
+            self._refresh_computed_in_place()
+            self.values_updated.emit()
+            return
+
+        if meta["kind"] == "item" and cm["kind"] == "rev":
+            item = meta["item"]
+            ym = cm["ym"]
+            if not txt:
+                # Empty clears direct total override and restores formula mode
+                if ym not in item.monthly_revenue_overrides:
+                    self._refresh_computed_in_place()
+                    return
+                if self._record_undo:
+                    self._record_undo(self.contract.id, f"恢复「{item.name}」{ym}公式计算")
+                item.monthly_revenue_overrides.pop(ym, None)
+                self.db.set_monthly_revenue_override(item.id, ym, None)
+                self._refresh_computed_in_place()
+                self.values_updated.emit()
+                return
+
+            try:
+                new_rev = round(float(txt.replace(",", "")), 2)
+            except ValueError:
+                QMessageBox.warning(self, "输入无效", "确认收入总价必须为有效数字（支持负数冲红，清空则恢复公式）。")
+                self._refresh_computed_in_place()
+                return
+
+            if ym in item.monthly_revenue_overrides and abs(item.monthly_revenue_overrides[ym] - new_rev) < 1e-6:
+                self._refresh_computed_in_place()
+                return
+            if self._record_undo:
+                self._record_undo(self.contract.id, f"直接填写「{item.name}」{ym}确认收入总价")
+            item.monthly_revenue_overrides[ym] = new_rev
+            self.db.set_monthly_revenue_override(item.id, ym, new_rev)
             self._refresh_computed_in_place()
             self.values_updated.emit()
 
@@ -817,7 +897,7 @@ class RevenueTab(QWidget):
                 continue
             meta = self._row_meta[r]
             cm = self._col_meta[c]
-            if (meta["kind"] == "item" and cm["kind"] == "data") or (
+            if (meta["kind"] == "item" and cm["kind"] in ("data", "rev")) or (
                 meta["kind"] == "section_flag" and cm["kind"] == "rev"
             ):
                 targets.append((r, c, meta, cm))
@@ -828,12 +908,18 @@ class RevenueTab(QWidget):
         self._updating = True
         self.scroll_table.blockSignals(True)
         for r, c, meta, cm in targets:
-            if meta["kind"] == "item":
+            if meta["kind"] == "item" and cm["kind"] == "data":
                 item: LineItem = meta["item"]
                 ym = cm["ym"]
                 item.monthly_data.pop(ym, None)
-                self.db.set_monthly_entry(item.id, ym, 0.0)
+                self.db.set_monthly_entry(item.id, ym, 0.0, preserve_override=True)
                 self.scroll_table.item(r, c).setText("")
+            elif meta["kind"] == "item" and cm["kind"] == "rev":
+                item = meta["item"]
+                ym = cm["ym"]
+                if ym in item.monthly_revenue_overrides:
+                    item.monthly_revenue_overrides.pop(ym, None)
+                    self.db.set_monthly_revenue_override(item.id, ym, None)
             else:
                 sec: Section = meta["section"]
                 ym = cm["ym"]
@@ -957,6 +1043,21 @@ class RevenueTab(QWidget):
                 self._clear_selected_cells()
             elif chosen == act_paste:
                 self._paste_from_clipboard()
+
+        elif meta["kind"] == "item" and cm["kind"] == "rev":
+            item = meta["item"]
+            ym = cm["ym"]
+            is_ovr = ym in item.monthly_revenue_overrides
+            act_restore = menu.addAction("恢复按公式计算（清除手填总价）")
+            act_restore.setEnabled(is_ovr)
+            chosen = menu.exec(self.scroll_table.viewport().mapToGlobal(pos))
+            if chosen == act_restore and is_ovr:
+                if self._record_undo:
+                    self._record_undo(self.contract.id, f"恢复「{item.name}」{ym}公式计算")
+                item.monthly_revenue_overrides.pop(ym, None)
+                self.db.set_monthly_revenue_override(item.id, ym, None)
+                self._refresh_computed_in_place()
+                self.values_updated.emit()
 
     def _quick_add_months(self) -> None:
         if not self.contract:

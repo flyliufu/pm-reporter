@@ -39,7 +39,7 @@ class ExcelImportWorker(QThread):
     """Parses selected Excel sheets and writes them into SQLite inside a background thread."""
 
     progress = Signal(int, int, str)  # current, total, status_text
-    finished_import = Signal(int, object)  # imported_count, last_contract_id
+    finished_import = Signal(int, object, list)  # imported_count, last_contract_id, skipped_sheets
     cancelled = Signal()
     failed = Signal(str)
 
@@ -50,6 +50,7 @@ class ExcelImportWorker(QThread):
         workbook_id: Optional[int],
         new_workbook_name: str,
         sheet_names: list[str],
+        template_mode: str = "auto",
         parent=None,
     ):
         super().__init__(parent)
@@ -58,20 +59,26 @@ class ExcelImportWorker(QThread):
         self.workbook_id = workbook_id
         self.new_workbook_name = new_workbook_name
         self.sheet_names = list(sheet_names)
+        self.template_mode = template_mode
 
     def run(self) -> None:
         worker_db: Optional[Database] = None
         try:
             total = max(1, len(self.sheet_names))
-            contracts = import_excel_workbook(
+            contracts, skipped = import_excel_workbook(
                 self.xlsx_path,
                 workbook_id=self.workbook_id or 0,
                 sheet_names=self.sheet_names,
+                template_mode=self.template_mode,
                 progress_cb=lambda cur, tot, msg: self.progress.emit(cur, max(1, tot), msg),
                 should_cancel=self.isInterruptionRequested,
             )
             if self.isInterruptionRequested():
                 self.cancelled.emit()
+                return
+
+            if not contracts:
+                self.finished_import.emit(0, None, skipped)
                 return
 
             self.progress.emit(total, total, f"正在写入 SQLite 数据库（共 {len(contracts)} 个 Sheet）...")
@@ -93,7 +100,7 @@ class ExcelImportWorker(QThread):
                     f"正在保存至数据库 ({idx}/{len(contracts)}): {c.sheet_name}",
                 )
 
-            self.finished_import.emit(len(contracts), last_cid)
+            self.finished_import.emit(len(contracts), last_cid, skipped)
         except Exception as exc:
             if not self.isInterruptionRequested():
                 self.failed.emit(str(exc))

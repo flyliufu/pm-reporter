@@ -65,9 +65,15 @@ def build_timeline_slots(
 
 
 def compute_contract(contract: Contract) -> ComputedContract:
-    """Compute all quotation totals, discount factor, monthly revenues (with cap), and subtotals."""
+    """Compute all quotation totals, discount factor, monthly revenues (with cap & overrides), and subtotals.
+
+    Supports both:
+    - New template ('new'): per-section service/non-service rounding & ROUND(..., 2) at each step (F, G, H).
+    - Old template ('old'): section-level total rounding & full-precision F/G chain matching legacy Excel formulas.
+    """
     tax_rate = to_dec(contract.tax_rate)
     tax_mult = Decimal("1") + tax_rate
+    is_old = (contract.template_type or "new") == "old"
 
     # Pass 1: Untaxed totals per item & section summaries
     item_untaxed: dict[int, Decimal] = {}
@@ -84,7 +90,7 @@ def compute_contract(contract: Contract) -> ComputedContract:
                 u = r2(to_dec(item.unit_price) * to_dec(item.quantity))
             elif item.pricing_mode == "lump_sum":
                 u = r2(to_dec(item.direct_untaxed_total))
-            else:  # "actual" (据实结算)
+            else:  # "actual" (据实结算) or "direct_tax_unit"
                 u = Decimal("0.00")
             item_untaxed[item.id] = u
             if item.fee_type == "service":
@@ -92,10 +98,26 @@ def compute_contract(contract: Contract) -> ComputedContract:
             else:
                 nonsvc_untaxed = r2(nonsvc_untaxed + u)
 
-        svc_tax = r2(svc_untaxed * tax_rate)
-        svc_taxed = r2(svc_untaxed + svc_tax)
-        nonsvc_tax = r2(nonsvc_untaxed * tax_rate)
-        nonsvc_taxed = r2(nonsvc_untaxed + nonsvc_tax)
+        if is_old:
+            # Old template sums the entire section untaxed total first, then computes 6% tax
+            sec_untaxed = r2(svc_untaxed + nonsvc_untaxed)
+            sec_tax = r2(sec_untaxed * tax_rate)
+            if nonsvc_untaxed == Decimal("0.00"):
+                svc_tax = sec_tax
+                nonsvc_tax = Decimal("0.00")
+            elif svc_untaxed == Decimal("0.00"):
+                svc_tax = Decimal("0.00")
+                nonsvc_tax = sec_tax
+            else:
+                svc_tax = r2(svc_untaxed * tax_rate)
+                nonsvc_tax = r2(sec_tax - svc_tax)
+            svc_taxed = r2(svc_untaxed + svc_tax)
+            nonsvc_taxed = r2(nonsvc_untaxed + nonsvc_tax)
+        else:
+            svc_tax = r2(svc_untaxed * tax_rate)
+            svc_taxed = r2(svc_untaxed + svc_tax)
+            nonsvc_tax = r2(nonsvc_untaxed * tax_rate)
+            nonsvc_taxed = r2(nonsvc_untaxed + nonsvc_tax)
 
         service_total_taxed = r2(service_total_taxed + svc_taxed)
         non_service_total_taxed = r2(non_service_total_taxed + nonsvc_taxed)
@@ -121,7 +143,7 @@ def compute_contract(contract: Contract) -> ComputedContract:
     else:
         discount_rate = (discount_price - non_service_total_taxed) / service_total_taxed
 
-    # Pass 2: Discounted prices (F, G, H), monthly revenue (with optional H-cap), and subtotals
+    # Pass 2: Discounted prices (F, G, H), monthly revenue (formula or direct total override), and subtotals
     contract_monthly_totals: dict[str, Decimal] = {ym: Decimal("0.00") for ym in contract.months}
     contract_subtotal_totals: dict[int, Decimal] = {g.id: Decimal("0.00") for g in contract.subtotal_groups}
     discounted_h_total = Decimal("0.00")
@@ -137,60 +159,91 @@ def compute_contract(contract: Contract) -> ComputedContract:
             u = item_untaxed[item.id]
             f_val: Optional[Decimal] = None
             g_val: Optional[Decimal] = None
+            g_calc: Optional[Decimal] = None  # Precision used for monthly formula multiplication
             h_val: Decimal = Decimal("0.00")
 
             if item.pricing_mode == "unit":
                 up = to_dec(item.unit_price)
                 qty = to_dec(item.quantity)
-                if item.fee_type == "service":
-                    f_val = r2(up * discount_rate)
+                if is_old:
+                    # Legacy Excel formulas do not prematurely ROUND F and G before multiplying
+                    f_raw = (up * discount_rate) if item.fee_type == "service" else up
+                    g_raw = f_raw * tax_mult
+                    f_val = r2(f_raw)
+                    g_val = r2(g_raw)
+                    g_calc = g_raw
+                    h_val = r2(g_raw * qty)
                 else:
-                    f_val = r2(up)
-                g_val = r2(f_val * tax_mult)
-                h_val = r2(g_val * qty)
+                    if item.fee_type == "service":
+                        f_val = r2(up * discount_rate)
+                    else:
+                        f_val = r2(up)
+                    g_val = r2(f_val * tax_mult)
+                    g_calc = g_val
+                    h_val = r2(g_val * qty)
             elif item.pricing_mode == "direct_tax_unit":
                 f_val = None
                 g_val = r2(to_dec(item.direct_tax_unit_price))
+                g_calc = to_dec(item.direct_tax_unit_price) if is_old else g_val
                 h_val = Decimal("0.00")
             elif item.pricing_mode == "lump_sum":
                 f_val = None
                 g_val = None
+                g_calc = None
                 h_val = r2(u * tax_mult)
             else:
                 f_val = None
                 g_val = None
+                g_calc = None
                 h_val = Decimal("0.00")
 
             discounted_h_total = r2(discounted_h_total + h_val)
             apply_h_cap = contract.is_package and item.pricing_mode != "direct_tax_unit"
 
-            # Monthly revenue recognition (supports negative reversal entries!)
+            # Monthly revenue recognition (supports direct total price override + negative reversal entries!)
             monthly_rev: dict[str, float] = {}
             monthly_capped: dict[str, bool] = {}
+            monthly_overridden: dict[str, bool] = {}
+            monthly_mismatch: dict[str, bool] = {}
+            monthly_formula_rev: dict[str, float] = {}
             cumulative = Decimal("0.00")
 
             for ym in contract.months:
                 data_val = to_dec(item.monthly_data.get(ym, 0.0))
-                if g_val is not None:
-                    raw_rev = r2(data_val * g_val)
+                if g_calc is not None:
+                    raw_rev = r2(data_val * g_calc)
                 else:
                     raw_rev = Decimal("0.00")
 
                 if apply_h_cap:
                     remaining_cap = max(Decimal("0.00"), r2(h_val - cumulative))
                     if raw_rev > remaining_cap and raw_rev > Decimal("0.00"):
-                        rev = remaining_cap
-                        capped = True
+                        formula_rev = remaining_cap
+                        formula_capped = True
                     else:
-                        rev = raw_rev
-                        capped = False
+                        formula_rev = raw_rev
+                        formula_capped = False
                 else:
-                    rev = raw_rev
+                    formula_rev = raw_rev
+                    formula_capped = False
+
+                if ym in item.monthly_revenue_overrides:
+                    rev = r2(to_dec(item.monthly_revenue_overrides[ym]))
                     capped = False
+                    overridden = True
+                    mismatch = abs(rev - formula_rev) >= Decimal("0.005")
+                else:
+                    rev = formula_rev
+                    capped = formula_capped
+                    overridden = False
+                    mismatch = False
 
                 cumulative = r2(cumulative + rev)
                 monthly_rev[ym] = float(rev)
                 monthly_capped[ym] = capped
+                monthly_overridden[ym] = overridden
+                monthly_mismatch[ym] = mismatch
+                monthly_formula_rev[ym] = float(formula_rev)
                 sec_monthly_totals[ym] = r2(sec_monthly_totals[ym] + rev)
                 contract_monthly_totals[ym] = r2(contract_monthly_totals[ym] + rev)
 
@@ -217,6 +270,9 @@ def compute_contract(contract: Contract) -> ComputedContract:
                 discounted_tax_total=float(h_val),
                 monthly_revenue=monthly_rev,
                 monthly_capped=monthly_capped,
+                monthly_overridden=monthly_overridden,
+                monthly_formula_mismatch=monthly_mismatch,
+                monthly_formula_revenue=monthly_formula_rev,
                 subtotal_values=subtotal_vals,
                 total_recognized=float(cumulative),
                 remaining_budget=remaining,

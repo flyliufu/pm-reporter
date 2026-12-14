@@ -17,6 +17,11 @@ FEE_TYPE_LABELS = {
     "non_service": "非服务费",
 }
 
+TEMPLATE_TYPE_LABELS = {
+    "new": "新模板",
+    "old": "老模板",
+}
+
 PRICING_MODE_LABELS = {
     "unit": "单价×数量",
     "direct_tax_unit": "直接含税单价(G)",
@@ -108,6 +113,7 @@ class LineItem:
     topic_no: str = ""
     sort_order: int = 0
     monthly_data: dict[str, float] = field(default_factory=dict)  # YYYY-MM -> data value
+    monthly_revenue_overrides: dict[str, float] = field(default_factory=dict)  # YYYY-MM -> direct total price override
 
 
 @dataclass
@@ -137,6 +143,7 @@ class Contract:
     pm_name: str = ""
     project_name: str = ""
     status: str = "执行中"
+    template_type: str = "new"  # "new" | "old"
     discount_price: Optional[float] = None  # None means no discount (equals final total)
     tax_rate: float = 0.06
     months: list[str] = field(default_factory=lambda: list(DEFAULT_MONTHS))
@@ -155,6 +162,9 @@ class ComputedItem:
     discounted_tax_total: float
     monthly_revenue: dict[str, float] = field(default_factory=dict)
     monthly_capped: dict[str, bool] = field(default_factory=dict)
+    monthly_overridden: dict[str, bool] = field(default_factory=dict)
+    monthly_formula_mismatch: dict[str, bool] = field(default_factory=dict)
+    monthly_formula_revenue: dict[str, float] = field(default_factory=dict)
     subtotal_values: dict[int, float] = field(default_factory=dict)
     total_recognized: float = 0.0
     remaining_budget: Optional[float] = None  # Only applicable to package contracts (打包合同)

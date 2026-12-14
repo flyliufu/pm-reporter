@@ -97,12 +97,44 @@ def list_excel_sheets(xlsx_path: Path) -> list[str]:
         wb.close()
 
 
+def classify_sheet_head(rows_head: list[tuple]) -> tuple[str, str]:
+    """Classify a sheet into 'new', 'old', or 'unsupported' from its top rows.
+
+    - 'new': table header row has I='专题号', B contains '单价', C contains '数量', D contains '总价'.
+    - 'old': table header row has I='专题号', B contains '数量', C contains '单价', D contains '总价'.
+    - 'unsupported': heterogeneous / non-standard / empty / registry sheets (rejected on import).
+    """
+    if not rows_head or all(all(v is None or str(v).strip() == "" for v in r) for r in rows_head):
+        return "unsupported", "空表"
+
+    has_any_topic = False
+    for r_vals in rows_head[1:12]:
+        if len(r_vals) < 9:
+            continue
+        b_txt = _cell_str(r_vals[1])
+        c_txt = _cell_str(r_vals[2])
+        d_txt = _cell_str(r_vals[3])
+        i_txt = _cell_str(r_vals[8])
+        if "专题号" in i_txt:
+            has_any_topic = True
+            if "总价" in d_txt:
+                if "单价" in b_txt and "数量" in c_txt:
+                    return "new", "新模板（B=单价, C=数量）"
+                if "数量" in b_txt and "单价" in c_txt:
+                    return "old", "老模板（B=数量, C=单价）"
+            return "unsupported", "异构表头（A–H列位不符）"
+
+    if has_any_topic:
+        return "unsupported", "异构表头（缺少标准单价/数量/总价列）"
+    return "unsupported", "非标准合同表（无专题号/报价表头）"
+
+
 def preview_excel_sheets(
     xlsx_path: Path,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
 ) -> list[dict]:
-    """Quickly inspect every sheet's metadata so users can preview & check which sheets to import."""
+    """Quickly inspect every sheet's metadata and classify into new / old / unsupported."""
     wb = openpyxl.load_workbook(str(xlsx_path), read_only=True, data_only=True)
     results: list[dict] = []
     try:
@@ -115,9 +147,9 @@ def preview_excel_sheets(
                 progress_cb(s_idx, total, sname)
             ws = wb[sname]
             rows_head: list[tuple] = []
-            for idx, row in enumerate(ws.iter_rows(min_row=1, max_row=10, max_col=12, values_only=True)):
+            for idx, row in enumerate(ws.iter_rows(min_row=1, max_row=12, max_col=12, values_only=True)):
                 rows_head.append(row)
-                if idx >= 9:
+                if idx >= 11:
                     break
             row1 = rows_head[0] if rows_head else ()
             client_name = normalize_client_name(_cell_str(row1[0])) if len(row1) > 0 else ""
@@ -125,31 +157,21 @@ def preview_excel_sheets(
             is_package = False
             pm_name = ""
             project_name = ""
-            has_contract_hdr = False
 
             for col_i in range(min(len(row1), 10)):
                 txt = _cell_str(row1[col_i])
                 nxt = _cell_str(row1[col_i + 1]) if col_i + 1 < len(row1) else ""
                 if txt == "合同号":
                     contract_no = nxt
-                    has_contract_hdr = True
                 elif "打包合同" in txt:
-                    is_package = nxt == "是"
-                    has_contract_hdr = True
+                    is_package = nxt.startswith("是")
                 elif txt.upper().startswith("PM"):
                     pm_name = nxt
-                    has_contract_hdr = True
                 elif txt == "项目名称":
                     project_name = nxt
-                    has_contract_hdr = True
 
-            has_price_hdr = False
-            for r_vals in rows_head[1:8]:
-                if len(r_vals) >= 4 and "未税总价" in _cell_str(r_vals[3]):
-                    has_price_hdr = True
-                    break
-
-            is_contract_like = has_contract_hdr or has_price_hdr
+            tpl_type, tpl_reason = classify_sheet_head(rows_head)
+            is_contract_like = tpl_type in ("new", "old")
             results.append(
                 {
                     "sheet_name": sname,
@@ -159,6 +181,8 @@ def preview_excel_sheets(
                     "project_name": project_name,
                     "is_package": is_package,
                     "is_contract_like": is_contract_like,
+                    "template_type": tpl_type,
+                    "template_reason": tpl_reason,
                 }
             )
     finally:
@@ -184,7 +208,7 @@ def _detect_timeline(
         hdr = _cell_str(ws_val.cell(hdr_row, c).value)
         next_hdr = _cell_str(ws_val.cell(hdr_row, c + 1).value) if c + 1 <= max_col else ""
 
-        if ym and (hdr == "数据" or "确认收入" in next_hdr or "结算" in next_hdr):
+        if ym and (hdr.startswith("数据") or "确认收入" in next_hdr or "结算" in next_hdr):
             if ym not in month_col_map:
                 months.append(ym)
                 month_col_map[ym] = (c, c + 1)
@@ -258,15 +282,80 @@ def _infer_fee_type(
 
 
 def _is_discount_price_label(text: str) -> bool:
-    """Match '优惠价', '优惠后总价', '优惠后总计（非服务费不参与折扣）', etc."""
+    """Match '优惠价', '优惠后', '优惠后总价', '优惠后总计（非服务费不参与折扣）', etc."""
     t = text.strip()
-    return ("优惠" in t) and ("价" in t or "总" in t)
+    if "优惠" not in t:
+        return False
+    return ("价" in t) or ("总" in t) or t.startswith("优惠后")
+
+
+def _is_table_header_row(ws_val: Worksheet, row_idx: int, template_type: str) -> bool:
+    """Return True if row_idx is a section table header row for the given template_type."""
+    if row_idx < 2 or row_idx > ws_val.max_row:
+        return False
+    b_txt = _cell_str(ws_val.cell(row_idx, 2).value)
+    c_txt = _cell_str(ws_val.cell(row_idx, 3).value)
+    d_txt = _cell_str(ws_val.cell(row_idx, 4).value)
+    i_txt = _cell_str(ws_val.cell(row_idx, 9).value)
+    if "总价" not in d_txt:
+        return False
+    if template_type == "old":
+        return "数量" in b_txt and "单价" in c_txt and ("专题号" in i_txt or i_txt == "")
+    return "单价" in b_txt and "数量" in c_txt and ("专题号" in i_txt or i_txt == "")
+
+
+def _infer_fee_type_old(
+    section_type: str,
+    item_name: str,
+    f_formula: Optional[str],
+    unit_price: float,
+    f_num: Optional[float],
+    discount_rate_hint: Optional[float],
+    discount_label: str,
+) -> str:
+    """Infer whether an old-template line item participates in discounting ('service') or not ('non_service')."""
+    if f_formula and isinstance(f_formula, str) and f_formula.startswith("="):
+        if "*" in f_formula:
+            return "service"
+        return "non_service"
+
+    # If hardcoded F value is present and contract has a real discount, compare F against unit_price
+    if (
+        unit_price > 0
+        and f_num is not None
+        and discount_rate_hint is not None
+        and abs(discount_rate_hint - 1.0) > 1e-4
+    ):
+        diff_nodisc = abs(f_num - unit_price)
+        diff_disc = abs(f_num - unit_price * discount_rate_hint)
+        if diff_nodisc <= 0.05 and diff_nodisc < diff_disc:
+            return "non_service"
+        if diff_disc <= max(0.05, abs(unit_price) * 0.005):
+            return "service"
+
+    # Check bottom discount label exclusion hints (e.g. '优惠后 总计（试剂耗材不参与折扣）')
+    if "不参与折扣" in discount_label:
+        if ("试剂" in discount_label or "耗材" in discount_label) and section_type == "reagent":
+            return "non_service"
+        if "采血包" in discount_label and section_type == "blood_kit" and "手册" not in item_name:
+            return "non_service"
+        if "非服务费" in discount_label:
+            return _infer_fee_type(section_type, item_name, None)
+
+    # Legacy contracts without explicit exclusions discount all quotation items uniformly
+    return "service"
 
 
 def _parse_single_sheet(
-    ws_val: Worksheet, ws_f: Worksheet, sheet_name: str, workbook_id: int, sort_order: int
+    ws_val: Worksheet,
+    ws_f: Worksheet,
+    sheet_name: str,
+    workbook_id: int,
+    sort_order: int,
+    template_type: str = "new",
 ) -> Contract:
     max_row = ws_val.max_row
+    is_old = template_type == "old"
 
     # 1. Row 1 Contract metadata
     client_name = normalize_client_name(_cell_str(ws_val.cell(1, 1).value))
@@ -280,18 +369,37 @@ def _parse_single_sheet(
         if txt == "合同号":
             contract_no = nxt
         elif "打包合同" in txt:
-            is_package = nxt == "是"
+            is_package = nxt.startswith("是")
         elif txt.upper().startswith("PM"):
             pm_name = nxt
         elif txt == "项目名称":
             project_name = nxt
 
+    # Pre-scan bottom summary for discount_price, discount_rate_hint, and discount_label
+    discount_price: Optional[float] = None
+    discount_rate_hint: Optional[float] = None
+    discount_label: str = ""
+    for scan_r in range(max(2, max_row - 25), max_row + 1):
+        sa = _cell_str(ws_val.cell(scan_r, 1).value)
+        if _is_discount_price_label(sa):
+            discount_label = sa
+            for dp_col in (2, 3, 4, 5):
+                dp = _to_float(ws_val.cell(scan_r, dp_col).value)
+                if dp is not None:
+                    discount_price = dp
+                    break
+        elif sa == "折扣系数":
+            for dr_col in (2, 3, 4, 5):
+                dr = _to_float(ws_val.cell(scan_r, dr_col).value)
+                if dr is not None:
+                    discount_rate_hint = dr
+                    break
+
     # 2. Find first section header row to detect timeline
     first_ym_row = 2
     first_hdr_row = 3
     for r in range(2, min(max_row + 1, 15)):
-        d_val = _cell_str(ws_val.cell(r, 4).value)
-        if "未税总价" in d_val:
+        if _is_table_header_row(ws_val, r, template_type):
             first_hdr_row = r
             first_ym_row = r - 1
             break
@@ -300,9 +408,11 @@ def _parse_single_sheet(
         ws_val, ws_f, first_ym_row, first_hdr_row
     )
 
-    # 3. Walk rows to extract sections, line items, and bottom discount_price
+    # 3. Walk rows to extract sections, line items, and raw monthly revenue snapshots
     sections: list[Section] = []
-    discount_price: Optional[float] = None
+    # Track raw Excel row numbers & monthly revenue values for post-pass formula vs override classification
+    item_raw_monthly: list[tuple[LineItem, Optional[float], dict[str, tuple[float, Optional[float], bool]]]] = []
+
     r = 2
     while r <= max_row:
         a_val = _cell_str(ws_val.cell(r, 1).value)
@@ -317,17 +427,21 @@ def _parse_single_sheet(
                     break
             r += 1
             continue
-        if a_val in ("服务费总计", "非服务费总计", "最终合同总计", "折扣系数"):
+        if a_val in ("服务费总计", "非服务费总计", "最终合同总计", "折扣系数", "总计"):
             r += 1
             continue
 
         # Detect start of a section
-        next_d = _cell_str(ws_val.cell(r + 1, 4).value) if r + 1 <= max_row else ""
-        is_section_start = (
-            a_val == "检测指标"
-            or a_val in ("采血包&手册", "试剂&耗材", "其他费用")
-            or (a_val != "" and "未税总价" in next_d and a_val != "费用汇总组成")
-        )
+        next_is_hdr = _is_table_header_row(ws_val, r + 1, template_type)
+        if is_old:
+            is_section_start = next_is_hdr and a_val != "费用汇总组成"
+        else:
+            next_d = _cell_str(ws_val.cell(r + 1, 4).value) if r + 1 <= max_row else ""
+            is_section_start = (
+                a_val == "检测指标"
+                or a_val in ("采血包&手册", "试剂&耗材", "其他费用")
+                or (a_val != "" and "未税总价" in next_d and a_val != "费用汇总组成")
+            )
         if not is_section_start:
             r += 1
             continue
@@ -341,13 +455,21 @@ def _parse_single_sheet(
                 if "基质" in _cell_str(ws_val.cell(r, col).value):
                     matrix = _cell_str(ws_val.cell(r, col + 1).value)
                     break
-        elif "采血包" in a_val:
+        elif "采血包" in a_val or (is_old and "手册" in a_val):
             sec_type = "blood_kit"
             sec_title = a_val
             matrix = ""
         elif "试剂" in a_val and "耗材" in a_val:
             sec_type = "reagent"
             sec_title = a_val
+            matrix = ""
+        elif is_old and ("其他" in a_val or "其它" in a_val):
+            sec_type = "other"
+            sec_title = a_val
+            matrix = ""
+        elif is_old:
+            sec_type = "assay"
+            sec_title = a_val or "检测项目"
             matrix = ""
         else:
             sec_type = "other"
@@ -360,13 +482,13 @@ def _parse_single_sheet(
         if flag_row >= 1:
             for ym, (_dcol, rcol) in month_col_map.items():
                 f_txt = _cell_str(ws_val.cell(flag_row, rcol).value)
-                if f_txt and f_txt != "是否提交系统":
+                if f_txt and f_txt != "是否提交系统" and f_txt not in ("确认收入/结算金额（元）", "数据"):
                     month_flags[ym] = f_txt
 
         hdr_row = r + 1
-        col_a_hdr = _cell_str(ws_val.cell(hdr_row, 1).value) or "工作内容"
-        col_b_hdr = str(ws_val.cell(hdr_row, 2).value or "未税单价（元）")
-        col_c_hdr = _cell_str(ws_val.cell(hdr_row, 3).value) or "数量"
+        col_a_hdr = _cell_str(ws_val.cell(hdr_row, 1).value) or ("项目" if is_old else "工作内容")
+        col_b_hdr = str(ws_val.cell(hdr_row, 2).value or ("数量" if is_old else "未税单价（元）"))
+        col_c_hdr = _cell_str(ws_val.cell(hdr_row, 3).value) or ("单价" if is_old else "数量")
 
         items: list[LineItem] = []
         r = hdr_row + 1
@@ -376,7 +498,19 @@ def _parse_single_sheet(
                 # Skip summary block (费用汇总组成 / 服务费 / 非服务费)
                 r += 3
                 break
-            if item_a in ("服务费总计", "非服务费总计", "最终合同总计", "折扣系数") or _is_discount_price_label(item_a):
+            if is_old and item_a == "税":
+                # Skip old section footer block (税 / 未税总计 / 含税总计)
+                r += 1
+                while r <= max_row and _cell_str(ws_val.cell(r, 1).value) in ("未税总计", "含税总计"):
+                    r += 1
+                break
+            if is_old and item_a in ("未税总计", "含税总计"):
+                r += 1
+                break
+            if item_a in ("服务费总计", "非服务费总计", "最终合同总计", "折扣系数", "总计") or _is_discount_price_label(item_a):
+                break
+            # Check if current row is the title row of the NEXT section
+            if r + 1 <= max_row and _is_table_header_row(ws_val, r + 1, template_type):
                 break
             if not item_a:
                 r += 1
@@ -398,6 +532,25 @@ def _parse_single_sheet(
             g_num = _to_float(raw_g)
             d_str = _cell_str(raw_d)
 
+            # Skip long narrative contract notes at bottom of sheet with no numbers/topic/months
+            if (
+                len(item_a) > 60
+                and b_num is None
+                and c_num is None
+                and d_num is None
+                and f_num is None
+                and g_num is None
+                and not topic_no
+            ):
+                r += 1
+                continue
+
+            # Map B/C according to template_type
+            if is_old:
+                qty_num, up_num = b_num, c_num
+            else:
+                up_num, qty_num = b_num, c_num
+
             unit_price = 0.0
             quantity = 0.0
             direct_untaxed = 0.0
@@ -411,7 +564,7 @@ def _parse_single_sheet(
                     direct_tax_unit = round(g_num, 2)
                 else:
                     pricing_mode = "actual"
-            elif b_num is None and c_num is None:
+            elif up_num is None and qty_num is None:
                 if is_dcsj_reagent and g_num is not None and g_num != 0:
                     pricing_mode = "direct_tax_unit"
                     direct_tax_unit = round(g_num, 2)
@@ -426,34 +579,52 @@ def _parse_single_sheet(
                     direct_untaxed = d_num or 0.0
             else:
                 pricing_mode = "unit"
-                unit_price = b_num or 0.0
-                quantity = c_num or 0.0
+                unit_price = up_num or 0.0
+                quantity = qty_num or 0.0
 
-            fee_type = _infer_fee_type(sec_type, item_a, f_formula if isinstance(f_formula, str) else None)
+            if is_old:
+                fee_type = _infer_fee_type_old(
+                    sec_type,
+                    item_a,
+                    f_formula if isinstance(f_formula, str) else None,
+                    unit_price,
+                    f_num,
+                    discount_rate_hint,
+                    discount_label,
+                )
+            else:
+                fee_type = _infer_fee_type(sec_type, item_a, f_formula if isinstance(f_formula, str) else None)
 
             monthly_data: dict[str, float] = {}
-            for ym, (dcol, _rcol) in month_col_map.items():
+            raw_m_info: dict[str, tuple[float, Optional[float], bool]] = {}
+            for ym, (dcol, rcol) in month_col_map.items():
                 mv = _to_float(ws_val.cell(r, dcol).value)
-                if mv is not None and mv != 0.0:
-                    monthly_data[ym] = mv
+                d_val = mv if (mv is not None and mv != 0.0) else 0.0
+                if d_val != 0.0:
+                    monthly_data[ym] = d_val
+                rv = _to_float(ws_val.cell(r, rcol).value)
+                rf = ws_f.cell(r, rcol).value
+                rf_is_formula = isinstance(rf, str) and rf.startswith("=")
+                if d_val != 0.0 or rv is not None:
+                    raw_m_info[ym] = (d_val, rv, rf_is_formula)
 
-            items.append(
-                LineItem(
-                    id=0,
-                    section_id=0,
-                    name=item_a,
-                    fee_type=fee_type,
-                    pricing_mode=pricing_mode,
-                    unit_price=unit_price,
-                    quantity=quantity,
-                    direct_untaxed_total=direct_untaxed,
-                    direct_tax_unit_price=direct_tax_unit,
-                    remark=remark,
-                    topic_no=topic_no,
-                    sort_order=len(items),
-                    monthly_data=monthly_data,
-                )
+            li = LineItem(
+                id=0,
+                section_id=0,
+                name=item_a,
+                fee_type=fee_type,
+                pricing_mode=pricing_mode,
+                unit_price=unit_price,
+                quantity=quantity,
+                direct_untaxed_total=direct_untaxed,
+                direct_tax_unit_price=direct_tax_unit,
+                remark=remark,
+                topic_no=topic_no,
+                sort_order=len(items),
+                monthly_data=monthly_data,
             )
+            items.append(li)
+            item_raw_monthly.append((li, g_num, raw_m_info))
             r += 1
 
         sections.append(
@@ -472,7 +643,7 @@ def _parse_single_sheet(
             )
         )
 
-    return Contract(
+    contract = Contract(
         id=0,
         workbook_id=workbook_id,
         sheet_name=sheet_name,
@@ -483,6 +654,7 @@ def _parse_single_sheet(
         pm_name=pm_name,
         project_name=project_name,
         status=infer_contract_status(sheet_name),
+        template_type=template_type,
         discount_price=discount_price,
         tax_rate=0.06,
         months=months,
@@ -490,37 +662,112 @@ def _parse_single_sheet(
         sections=sections,
     )
 
+    # Post-pass: Reconcile hardcoded monthly revenues against formula logic!
+    # If a hardcoded revenue cell matches the formula calculation (data * G), keep it in formula mode;
+    # otherwise preserve it as a direct total price override (monthly_revenue_overrides).
+    # Assign temporary IDs so compute_contract can evaluate all items cleanly.
+    tmp_sid = 1
+    tmp_iid = 1
+    for sec in contract.sections:
+        sec.id = tmp_sid
+        tmp_sid += 1
+        for it in sec.items:
+            it.id = tmp_iid
+            tmp_iid += 1
+
+    comp = compute_contract(contract)
+    for li, excel_g, raw_m_info in item_raw_monthly:
+        # Find computed item
+        ci = None
+        for sc in comp.sections.values():
+            if li.id in sc.items:
+                ci = sc.items[li.id]
+                break
+        if ci is None:
+            continue
+        for ym, (d_val, rv, rf_is_formula) in raw_m_info.items():
+            if rv is None:
+                continue
+            rv_r2 = round(rv, 2)
+            formula_rev = ci.monthly_revenue.get(ym, 0.0)
+            # Exact match with system formula logic -> use formula mode without overriding user data
+            if abs(rv_r2 - formula_rev) < 0.005:
+                continue
+            # If Excel G matches d_val * excel_g exactly for an unpriced item, upgrade to direct_tax_unit formula mode
+            if d_val != 0.0 and excel_g is not None and abs(rv_r2 - round(d_val * excel_g, 2)) < 0.005:
+                if li.pricing_mode in ("actual", "lump_sum") and li.unit_price == 0.0 and li.quantity == 0.0:
+                    li.pricing_mode = "direct_tax_unit"
+                    li.direct_tax_unit_price = round(excel_g, 2)
+                    continue
+            # Never overwrite user's table value: preserve exact value from Excel; UI will highlight mismatch in red
+            li.monthly_revenue_overrides[ym] = rv_r2
+
+    # Reset temporary IDs back to 0 for DB insertion
+    for sec in contract.sections:
+        sec.id = 0
+        for it in sec.items:
+            it.id = 0
+
+    return contract
+
 
 def import_excel_workbook(
     xlsx_path: Path,
     workbook_id: int,
     sheet_names: Optional[list[str]] = None,
+    template_mode: str = "auto",
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
-) -> list[Contract]:
-    """Import one or all sheets from an Excel workbook into Contract domain objects."""
+) -> tuple[list[Contract], list[tuple[str, str]]]:
+    """Import valid new/old template sheets from an Excel workbook.
+
+    Heterogeneous / unsupported sheets are skipped and returned in `skipped_sheets`.
+    Returns `(contracts, skipped_sheets)` where `skipped_sheets` is `[(sheet_name, reason), ...]`.
+    """
     if progress_cb:
         progress_cb(0, max(1, len(sheet_names) if sheet_names is not None else 1), "正在打开 Excel 文件...")
     wb_val = openpyxl.load_workbook(str(xlsx_path), data_only=True)
     if should_cancel and should_cancel():
         wb_val.close()
-        return []
+        return [], []
     wb_f = openpyxl.load_workbook(str(xlsx_path), data_only=False)
     try:
         targets = sheet_names if sheet_names is not None else list(wb_val.sheetnames)
         valid_targets = [s for s in targets if s in wb_val.sheetnames]
         total = len(valid_targets)
         contracts: list[Contract] = []
+        skipped: list[tuple[str, str]] = []
         for idx, sname in enumerate(valid_targets):
             if should_cancel and should_cancel():
                 break
             if progress_cb:
                 progress_cb(idx + 1, total, f"正在解析 Sheet ({idx + 1}/{total}): {sname}")
+            ws_v = wb_val[sname]
+            head_rows = [
+                tuple(ws_v.cell(rr, cc).value for cc in range(1, 13))
+                for rr in range(1, min(ws_v.max_row, 12) + 1)
+            ]
+            detected_tpl, reason = classify_sheet_head(head_rows)
+            if detected_tpl == "unsupported":
+                skipped.append((sname, reason))
+                continue
+            if template_mode == "new" and detected_tpl != "new":
+                skipped.append((sname, f"识别为老模板，与所选「新模板」不符"))
+                continue
+            if template_mode == "old" and detected_tpl != "old":
+                skipped.append((sname, f"识别为新模板，与所选「老模板」不符"))
+                continue
+
             c = _parse_single_sheet(
-                wb_val[sname], wb_f[sname], sname, workbook_id=workbook_id, sort_order=idx
+                ws_v,
+                wb_f[sname],
+                sname,
+                workbook_id=workbook_id,
+                sort_order=len(contracts),
+                template_type=detected_tpl,
             )
             contracts.append(c)
-        return contracts
+        return contracts, skipped
     finally:
         wb_val.close()
         wb_f.close()
@@ -757,17 +1004,31 @@ def _write_contract_sheet(
         ws.row_dimensions[t_row].height = 24.0
 
         # Section table header row A..I
-        hdr_cells = [
-            (1, sec.col_a_header or "工作内容", pal.hdr_bold),
-            (2, sec.col_b_header or "未税单价（元）", pal.hdr_bold),
-            (3, sec.col_c_header or "数量", pal.hdr_bold),
-            (4, "未税总价（元）", pal.hdr_bold),
-            (5, "备注", pal.hdr_bold),
-            (6, "折后单价", pal.hdr_money),
-            (7, "折后单价\n(含税)", pal.hdr_money),
-            (8, "折后总价\n（含税）", pal.hdr_money),
-            (9, "专题号", pal.hdr_topic),
-        ]
+        is_old_tpl = (contract.template_type or "new") == "old"
+        if is_old_tpl:
+            hdr_cells = [
+                (1, sec.col_a_header or "项目", pal.hdr_bold),
+                (2, sec.col_b_header or "数量", pal.hdr_bold),
+                (3, sec.col_c_header or "单价", pal.hdr_bold),
+                (4, "总价", pal.hdr_bold),
+                (5, "备注", pal.hdr_bold),
+                (6, "折后单价", pal.hdr_money),
+                (7, "折后单价\n(含税)", pal.hdr_money),
+                (8, "折后总价\n（含税）", pal.hdr_money),
+                (9, "专题号", pal.hdr_topic),
+            ]
+        else:
+            hdr_cells = [
+                (1, sec.col_a_header or "工作内容", pal.hdr_bold),
+                (2, sec.col_b_header or "未税单价（元）", pal.hdr_bold),
+                (3, sec.col_c_header or "数量", pal.hdr_bold),
+                (4, "未税总价（元）", pal.hdr_bold),
+                (5, "备注", pal.hdr_bold),
+                (6, "折后单价", pal.hdr_money),
+                (7, "折后单价\n(含税)", pal.hdr_money),
+                (8, "折后总价\n（含税）", pal.hdr_money),
+                (9, "专题号", pal.hdr_topic),
+            ]
         for col, text, st in hdr_cells:
             cell = ws.cell(h_row, col, text)
             pal.apply(cell, st)
@@ -786,21 +1047,38 @@ def _write_contract_sheet(
             pal.apply(c_a, pal.data_text)
 
             if item.pricing_mode == "unit":
-                c_b = ws.cell(ir, 2, item.unit_price)
-                pal.apply(c_b, pal.data_num)
-                c_c = ws.cell(ir, 3, item.quantity)
-                pal.apply(c_c, pal.data_num)
-                c_d = ws.cell(ir, 4, f"=ROUND(B{ir}*C{ir},2)")
-                pal.apply(c_d, pal.data_money)
-                if item.fee_type == "service":
-                    c_f = ws.cell(ir, 6, f"=ROUND(B{ir}*$B${r_disc_rate},2)")
+                if is_old_tpl:
+                    c_b = ws.cell(ir, 2, item.quantity)
+                    pal.apply(c_b, pal.data_num)
+                    c_c = ws.cell(ir, 3, item.unit_price)
+                    pal.apply(c_c, pal.data_num)
+                    c_d = ws.cell(ir, 4, f"=ROUND(B{ir}*C{ir},2)")
+                    pal.apply(c_d, pal.data_money)
+                    if item.fee_type == "service":
+                        c_f = ws.cell(ir, 6, f"=C{ir}*$B${r_disc_rate}")
+                    else:
+                        c_f = ws.cell(ir, 6, f"=C{ir}")
+                    pal.apply(c_f, pal.data_money)
+                    c_g = ws.cell(ir, 7, f"=F{ir}*{tax_mult}")
+                    pal.apply(c_g, pal.data_money)
+                    c_h = ws.cell(ir, 8, f"=ROUND(G{ir}*B{ir},2)")
+                    pal.apply(c_h, pal.data_money)
                 else:
-                    c_f = ws.cell(ir, 6, f"=ROUND(B{ir},2)")
-                pal.apply(c_f, pal.data_money)
-                c_g = ws.cell(ir, 7, f"=ROUND(F{ir}*{tax_mult},2)")
-                pal.apply(c_g, pal.data_money)
-                c_h = ws.cell(ir, 8, f"=ROUND(G{ir}*C{ir},2)")
-                pal.apply(c_h, pal.data_money)
+                    c_b = ws.cell(ir, 2, item.unit_price)
+                    pal.apply(c_b, pal.data_num)
+                    c_c = ws.cell(ir, 3, item.quantity)
+                    pal.apply(c_c, pal.data_num)
+                    c_d = ws.cell(ir, 4, f"=ROUND(B{ir}*C{ir},2)")
+                    pal.apply(c_d, pal.data_money)
+                    if item.fee_type == "service":
+                        c_f = ws.cell(ir, 6, f"=ROUND(B{ir}*$B${r_disc_rate},2)")
+                    else:
+                        c_f = ws.cell(ir, 6, f"=ROUND(B{ir},2)")
+                    pal.apply(c_f, pal.data_money)
+                    c_g = ws.cell(ir, 7, f"=ROUND(F{ir}*{tax_mult},2)")
+                    pal.apply(c_g, pal.data_money)
+                    c_h = ws.cell(ir, 8, f"=ROUND(G{ir}*C{ir},2)")
+                    pal.apply(c_h, pal.data_money)
             elif item.pricing_mode == "direct_tax_unit":
                 c_b = ws.cell(ir, 2, "-")
                 pal.apply(c_b, pal.data_num)
@@ -862,16 +1140,18 @@ def _write_contract_sheet(
                 cd = ws.cell(ir, dcol, m_val if m_val != 0 else None)
                 pal.apply(cd, pal.data_num)
 
-                if contract.is_package and item.pricing_mode != "direct_tax_unit":
-                    if not prev_rev_refs:
-                        rev_formula = f"=ROUND(MIN({d_let}{ir}*$G{ir},MAX(0,$H{ir})),2)"
-                    else:
-                        prev_sum = "+".join(prev_rev_refs)
-                        rev_formula = f"=ROUND(MIN({d_let}{ir}*$G{ir},MAX(0,$H{ir}-({prev_sum}))),2)"
+                if ym in item.monthly_revenue_overrides:
+                    cr = ws.cell(ir, rcol, round(item.monthly_revenue_overrides[ym], 2))
                 else:
-                    rev_formula = f"=ROUND({d_let}{ir}*$G{ir},2)"
-
-                cr = ws.cell(ir, rcol, rev_formula)
+                    if contract.is_package and item.pricing_mode != "direct_tax_unit":
+                        if not prev_rev_refs:
+                            rev_formula = f"=ROUND(MIN({d_let}{ir}*$G{ir},MAX(0,$H{ir})),2)"
+                        else:
+                            prev_sum = "+".join(prev_rev_refs)
+                            rev_formula = f"=ROUND(MIN({d_let}{ir}*$G{ir},MAX(0,$H{ir}-({prev_sum}))),2)"
+                    else:
+                        rev_formula = f"=ROUND({d_let}{ir}*$G{ir},2)"
+                    cr = ws.cell(ir, rcol, rev_formula)
                 pal.apply(cr, pal.data_money)
                 prev_rev_refs.append(f"{r_let}{ir}")
 

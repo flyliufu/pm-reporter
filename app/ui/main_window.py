@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from app.calculator import compute_contract
 from app.database import Database
 from app.excel_io import export_contracts_to_excel, import_excel_workbook
-from app.models import CONTRACT_STATUSES, Contract, normalize_client_name
+from app.models import CONTRACT_STATUSES, Contract, TEMPLATE_TYPE_LABELS, normalize_client_name
 from app.paths import app_base_dir, default_db_path, template_xlsx_path
 from app.ui.dialogs import ExportExcelDialog, ImportExcelDialog
 from app.ui.pricing_tab import PricingTab
@@ -223,6 +223,10 @@ class MainWindow(QMainWindow):
         for st in CONTRACT_STATUSES:
             self.cb_status.addItem(st, st)
 
+        self.cb_template = QComboBox()
+        for k, v in TEMPLATE_TYPE_LABELS.items():
+            self.cb_template.addItem(v, k)
+
         self.sp_discount_price = QDoubleSpinBox()
         self.sp_discount_price.setRange(0, 1e11)
         self.sp_discount_price.setDecimals(2)
@@ -242,6 +246,7 @@ class MainWindow(QMainWindow):
             ed.editingFinished.connect(self._save_header)
         self.cb_package.currentIndexChanged.connect(self._save_header)
         self.cb_status.currentIndexChanged.connect(self._save_header)
+        self.cb_template.currentIndexChanged.connect(self._save_header)
         self.sp_discount_price.editingFinished.connect(self._save_header)
         self.sp_tax_rate.editingFinished.connect(self._save_header)
 
@@ -264,7 +269,13 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.sp_discount_price, 1, 6)
         grid.addWidget(QLabel("税率:"), 1, 7)
         grid.addWidget(self.sp_tax_rate, 1, 8)
-        grid.addWidget(save_hdr_btn, 1, 9, 1, 2)
+        grid.addWidget(QLabel("模板:"), 1, 9)
+        tpl_save_row = QHBoxLayout()
+        tpl_save_row.setContentsMargins(0, 0, 0, 0)
+        tpl_save_row.setSpacing(6)
+        tpl_save_row.addWidget(self.cb_template)
+        tpl_save_row.addWidget(save_hdr_btn)
+        grid.addLayout(tpl_save_row, 1, 10)
 
         grid.setColumnStretch(1, 2)
         grid.setColumnStretch(3, 3)
@@ -312,7 +323,8 @@ class MainWindow(QMainWindow):
         if demo_file.exists():
             try:
                 wb_id = self.db.create_workbook("示例台账 (demo.xlsx)", str(demo_file))
-                for c in import_excel_workbook(demo_file, wb_id):
+                contracts, _skipped = import_excel_workbook(demo_file, wb_id)
+                for c in contracts:
                     self.db.save_full_contract(c)
                 return
             except Exception:
@@ -344,6 +356,8 @@ class MainWindow(QMainWindow):
                 if kw and kw not in hay:
                     continue
                 tags = []
+                if (c.template_type or "new") == "old":
+                    tags.append("老")
                 if c.is_package:
                     tags.append("打包")
                 if c.status and c.status != "执行中":
@@ -473,6 +487,7 @@ class MainWindow(QMainWindow):
             self.ed_project,
             self.cb_package,
             self.cb_status,
+            self.cb_template,
             self.sp_discount_price,
             self.sp_tax_rate,
         ):
@@ -493,6 +508,8 @@ class MainWindow(QMainWindow):
         self.cb_package.setCurrentIndex(1 if c.is_package else 0)
         st_idx = self.cb_status.findData(c.status or "执行中")
         self.cb_status.setCurrentIndex(st_idx if st_idx >= 0 else 0)
+        tpl_idx = self.cb_template.findData(c.template_type or "new")
+        self.cb_template.setCurrentIndex(tpl_idx if tpl_idx >= 0 else 0)
         self.sp_discount_price.setValue(comp.discount_price)
         self.sp_tax_rate.setValue(round(c.tax_rate * 100.0, 2))
 
@@ -517,6 +534,7 @@ class MainWindow(QMainWindow):
         new_proj = self.ed_project.text().strip()
         new_pkg = bool(self.cb_package.currentData())
         new_status = str(self.cb_status.currentData() or "执行中")
+        new_tpl = str(self.cb_template.currentData() or "new")
         new_dp = round(self.sp_discount_price.value(), 2)
         new_tax = round(self.sp_tax_rate.value() / 100.0, 6)
 
@@ -530,6 +548,7 @@ class MainWindow(QMainWindow):
             and new_proj == c.project_name
             and new_pkg == c.is_package
             and new_status == (c.status or "执行中")
+            and new_tpl == (c.template_type or "new")
             and abs(new_dp - old_dp) < 1e-6
             and abs(new_tax - c.tax_rate) < 1e-6
         ):
@@ -543,6 +562,7 @@ class MainWindow(QMainWindow):
         c.project_name = new_proj
         c.is_package = new_pkg
         c.status = new_status
+        c.template_type = new_tpl
         c.discount_price = new_dp
         c.tax_rate = new_tax
         self.db.update_contract_header(c)
@@ -625,7 +645,35 @@ class MainWindow(QMainWindow):
         if self._import_worker is not None and self._import_worker.isRunning():
             QMessageBox.information(self, "提示", "当前已有导入任务正在后台运行，请稍候。")
             return
-        dlg = ImportExcelDialog(self.db, self)
+
+        # Ask the user whether to import New Template, Old Template, or Auto-detect (mixed)
+        ask = QMessageBox(self)
+        ask.setWindowTitle("选择导入模板类型")
+        ask.setIcon(QMessageBox.Question)
+        ask.setText("请选择本次要导入的 Excel 模板类型：")
+        ask.setInformativeText(
+            "• 新模板：B列=未税单价，C列=数量（服务费/非服务费分拆）\n"
+            "• 老模板：B列=数量，C列=单价（按老项目表格逻辑计算）\n"
+            "• 自动识别：工作簿同时包含新/老项目时自动分别识别\n"
+            "（异构/非标准 Sheet 将提示用户并跳过，不导入系统）"
+        )
+        btn_new = ask.addButton("新模板", QMessageBox.AcceptRole)
+        btn_old = ask.addButton("老模板", QMessageBox.AcceptRole)
+        btn_auto = ask.addButton("自动识别（新/老混合）", QMessageBox.AcceptRole)
+        btn_cancel = ask.addButton("取消", QMessageBox.RejectRole)
+        ask.setDefaultButton(btn_auto)
+        ask.exec()
+        clicked = ask.clickedButton()
+        if clicked is None or clicked == btn_cancel:
+            return
+        if clicked == btn_new:
+            chosen_mode = "new"
+        elif clicked == btn_old:
+            chosen_mode = "old"
+        else:
+            chosen_mode = "auto"
+
+        dlg = ImportExcelDialog(self.db, default_template_mode=chosen_mode, parent=self)
         if not dlg.exec():
             return
 
@@ -633,6 +681,7 @@ class MainWindow(QMainWindow):
         wb_id = dlg.target_workbook_id()
         new_wb_name = dlg.new_workbook_name()
         xlsx_path = dlg.selected_path
+        tpl_mode = dlg.template_mode()
         if not xlsx_path or not selected_sheets:
             return
 
@@ -658,6 +707,7 @@ class MainWindow(QMainWindow):
             workbook_id=wb_id,
             new_workbook_name=new_wb_name,
             sheet_names=selected_sheets,
+            template_mode=tpl_mode,
             parent=self,
         )
         prog.canceled.connect(worker.requestInterruption)
@@ -684,16 +734,28 @@ class MainWindow(QMainWindow):
             self._import_progress.setLabelText(msg)
         self.statusBar().showMessage(msg)
 
-    def _on_import_finished(self, count: int, last_cid: object) -> None:
+    def _on_import_finished(self, count: int, last_cid: object, skipped: list) -> None:
         self._cleanup_import_ui()
         self._reload_tree(select_contract_id=last_cid if isinstance(last_cid, int) else None)
         self.summary_tab.reload_filters()
-        self.statusBar().showMessage(f"后台导入完成：成功导入 {count} 个 Sheet", 8000)
-        QMessageBox.information(
-            self,
-            "导入成功",
-            f"已在后台线程成功导入 {count} 个 Sheet 至 SQLite 数据库。",
-        )
+        if skipped:
+            skip_lines = "\n".join(f"• {s_name}（{reason}）" for s_name, reason in skipped[:12])
+            if len(skipped) > 12:
+                skip_lines += f"\n…等共 {len(skipped)} 个"
+            self.statusBar().showMessage(f"导入完成：成功 {count} 个，跳过 {len(skipped)} 个异构/不符表", 8000)
+            QMessageBox.information(
+                self,
+                "导入完成（含跳过提示）",
+                f"已成功导入 {count} 个 Sheet 至 SQLite 数据库。\n\n"
+                f"以下 {len(skipped)} 个 Sheet 未导入系统：\n{skip_lines}",
+            )
+        else:
+            self.statusBar().showMessage(f"后台导入完成：成功导入 {count} 个 Sheet", 8000)
+            QMessageBox.information(
+                self,
+                "导入成功",
+                f"已在后台线程成功导入 {count} 个 Sheet 至 SQLite 数据库。",
+            )
 
     def _on_import_cancelled(self) -> None:
         self._cleanup_import_ui()
