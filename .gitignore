@@ -1,0 +1,28 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv_win/
+venv/
+*.egg-info/
+
+# PyInstaller build outputs
+build/
+dist/
+
+# Runtime SQLite database & local backups
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Ad-hoc exported Excel files in workspace root (keep pure style template only)
+/*.xlsx
+!assets/template.xlsx
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
